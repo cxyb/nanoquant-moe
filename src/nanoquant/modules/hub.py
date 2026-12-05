@@ -311,7 +311,8 @@ class NanoQuantModel(nn.Module, PyTorchModelHubMixin):
         return cls(model, config, base_model_id=base_model_id)
 
     @classmethod
-    def quantize_model(cls, model_id: str, quant_config: NanoQuantConfigDataclass) -> torch.nn.Module:
+    def quantize_model(cls, model_id: str, quant_config: NanoQuantConfigDataclass,
+                       qmodel_path: Optional[str] = None) -> torch.nn.Module:
         """
         Quantize a model using NanoQuant pipeline.
         
@@ -327,6 +328,8 @@ class NanoQuantModel(nn.Module, PyTorchModelHubMixin):
         """
         # Convert config to dict for compatibility with existing functions
         quant_dict = quant_config.to_dict()
+        # Path used by compress_block_recon to write/read per-block resume checkpoints.
+        quant_dict['_resume_path'] = qmodel_path
 
         # Load model and fp_model
         device_map = quant_dict.get('device_map', 'cpu')
@@ -400,12 +403,15 @@ class NanoQuantModel(nn.Module, PyTorchModelHubMixin):
 
         # Quantize the model (includes tuning if tune_model=True)
         logger.info(f"Quantizing model: {model_id}")
-        model = cls.quantize_model(model_id, quant_config)
+        model = cls.quantize_model(model_id, quant_config, qmodel_path=qmodel_path)
 
         # Save model if path is provided
         if qmodel_path:
             cls._save_checkpoint(model, qmodel_path)
             logger.info(f"Saved quantized model to {qmodel_path}")
+            # Final checkpoint is safe -> drop the per-block resume artifacts.
+            from ..utils.resume import clear_resume
+            clear_resume(qmodel_path)
 
         # Create wrapper instance
         return cls(model, quant_config, base_model_id=model_id)

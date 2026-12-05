@@ -242,23 +242,33 @@ def register_stats(model, stats: dict):
 
     print(f"Attaching statistics to {len(linear_layers)} layers...")
 
+    # A cold MoE expert (never routed any calibration token) accumulates an all-zero
+    # norm, which would make the importance-weighted ADMM objective degenerate. Treat
+    # all-zero (or missing) stats as "no signal" and fall back to uniform ones().
+    # Dense models fire every layer, so their non-zero stats are never overridden.
+    def _or_uniform(name, key, width):
+        t = stats[key].get(name)
+        # Fall back to uniform when there is no usable signal: missing, empty, all-zero
+        # (never-routed expert), or non-finite (a near-cold expert whose online-calibration
+        # math produced nan/inf). A non-finite norm must NOT reach ADMM or the tuning loss.
+        if (t is None or t.numel() == 0 or not bool(torch.isfinite(t).all())
+                or float(t.abs().sum()) == 0.0):
+            return torch.ones(width, device=device), (t is not None)
+        return t, False
+
+    cold = 0
     for name, m in linear_layers.items():
-        # 2. Register Input Norm (i_norm)
-        if name in stats['i_norm']:
-            # persistent=False means these buffers won't be saved in the model's state_dict
-            # (checkpoints), keeping the file size small.
-            m.register_buffer("i_norm", stats['i_norm'][name], persistent=False)
-        else:
-            # Fallback: If stats are missing, register a tensor of ones (Identity op).
-            m.register_buffer("i_norm", torch.ones(m.weight.shape[1], device=device), persistent=False)
-        # 3. Register Output Norm (o_norm)
-        if name in stats['o_norm']:
-            m.register_buffer("o_norm", stats['o_norm'][name], persistent=False)
-        else:
-            m.register_buffer("o_norm", torch.ones(m.weight.shape[0], device=device), persistent=False)
+        # persistent=False keeps these buffers out of the saved state_dict (small files).
+        i_norm, i_cold = _or_uniform(name, 'i_norm', m.weight.shape[1])
+        o_norm, o_cold = _or_uniform(name, 'o_norm', m.weight.shape[0])
+        m.register_buffer("i_norm", i_norm, persistent=False)
+        m.register_buffer("o_norm", o_norm, persistent=False)
+        cold += 1 if (i_cold or o_cold) else 0
         count += 1
 
     print(f"Registered i_norm and o_norm buffers to {len(linear_layers)} layers")
+    if cold:
+        print(f"[MoE] {cold} layer(s) had zero calibration mass (cold experts) -> uniform importance fallback")
     return model
 
 

@@ -66,7 +66,9 @@ def _admm_solve_step(X, Y, Z, U, rho, reg, eps=1e-12):
     Solve: (X^T X + stabilizer*I) * Factor = X^T Y + rho*(Z-U)
     """
     orig_dtype = X.dtype
-    X, Y, Z, U = (t.to(torch.float32) for t in (X, Y, Z, U))
+    # nan_to_num guards against non-finite activations/factors propagating from an
+    # earlier degenerate step (e.g. a cold MoE expert with almost no routed tokens).
+    X, Y, Z, U = (torch.nan_to_num(t.to(torch.float32)) for t in (X, Y, Z, U))
 
     Xt = X.mT  # view, no materialization
     system_matrix = Xt @ X  # (k,k)
@@ -85,10 +87,23 @@ def _admm_solve_step(X, Y, Z, U, rho, reg, eps=1e-12):
     if info.item() == 0:
         Factor = torch.cholesky_solve(rhs, L, upper=False)
     else:
-        # Rare fallback
-        Factor = torch.linalg.solve(system_matrix, rhs)
+        # The system is not SPD -- typically rank-deficient (a rarely/never-routed
+        # expert gives a singular Gram matrix). torch.linalg.solve would raise here,
+        # so escalate a diagonal ridge, then fall back to an SVD pseudo-inverse
+        # (CUDA-safe, tolerates singular systems) as a last resort. Never crash.
+        base = system_matrix.diagonal().mean().abs().clamp(min=eps)
+        Factor = None
+        for mult in (1e-3, 1e-1, 1.0, 10.0):
+            M = system_matrix.clone()
+            M.diagonal().add_(base * mult)
+            L2, info2 = torch.linalg.cholesky_ex(M, upper=False)
+            if info2.item() == 0:
+                Factor = torch.cholesky_solve(rhs, L2, upper=False)
+                break
+        if Factor is None:
+            Factor = torch.linalg.pinv(system_matrix) @ rhs
 
-    return Factor.to(orig_dtype)
+    return torch.nan_to_num(Factor).to(orig_dtype)
 
 
 @torch.no_grad()

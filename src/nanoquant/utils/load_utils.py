@@ -39,12 +39,12 @@ def load_model(model_id, seqlen=2048, device_map="cpu"):
     # load model with device_map
     if device_map == "cpu":
         # Default: load to CPU for calibration and training
-        model = AutoModelForCausalLM.from_pretrained(model_id, config=config, dtype=torch.bfloat16,
+        model = AutoModelForCausalLM.from_pretrained(model_id, config=config, torch_dtype=torch.bfloat16,
                                                      attn_implementation="sdpa", low_cpu_mem_usage=True,
                                                      trust_remote_code=True, device_map={'': 'cpu'})
     else:
         # For large models: load with specified device_map (e.g., "auto" for GPU+CPU offloading)
-        model = AutoModelForCausalLM.from_pretrained(model_id, config=config, dtype=torch.bfloat16,
+        model = AutoModelForCausalLM.from_pretrained(model_id, config=config, torch_dtype=torch.bfloat16,
                                                      attn_implementation="sdpa", low_cpu_mem_usage=True,
                                                      trust_remote_code=True, device_map=device_map,
                                                      max_memory={0: '80GiB'})
@@ -82,7 +82,9 @@ def load_model(model_id, seqlen=2048, device_map="cpu"):
                 model.model.decoder.embed_positions = new_embed_positions
                 print(f"Resized 'model.decoder.embed_positions' from {old_num_positions} to {new_num_positions}.")
 
-        elif model.config.model_type in ["llama", "mistral", "mixtral"] or model.config.model_type.startswith("gemma"):
+        elif model.config.model_type in ["llama", "mistral", "mixtral", "qwen2", "qwen3", "qwen2_moe",
+                                          "qwen3_moe", "olmoe", "deepseek_v2", "deepseek_v3"] \
+                or model.config.model_type.startswith("gemma"):
             print(
                 f"Model type is {model.config.model_type} which uses RoPE. `max_position_embeddings` in config updated. No learned embedding resize needed."
             )
@@ -109,11 +111,16 @@ def load_tokenizer(model_name):
         tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=False, trust_remote_code=True)
     gen_cfg = GenerationConfig.from_pretrained(model_name)
 
-    def resolve_id(token_id):
-        return token_id if isinstance(token_id, int) else token_id[0]
+    def resolve_id(token_id, fallback):
+        # generation_config may provide None (e.g. OLMoE has no BOS) or a list of ids.
+        if token_id is None:
+            return fallback
+        if isinstance(token_id, int):
+            return token_id
+        return token_id[0] if len(token_id) else fallback
 
-    tokenizer.bos_token_id = resolve_id(gen_cfg.bos_token_id)
-    tokenizer.eos_token_id = resolve_id(gen_cfg.eos_token_id)
+    tokenizer.bos_token_id = resolve_id(gen_cfg.bos_token_id, tokenizer.bos_token_id)
+    tokenizer.eos_token_id = resolve_id(gen_cfg.eos_token_id, tokenizer.eos_token_id)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     return tokenizer

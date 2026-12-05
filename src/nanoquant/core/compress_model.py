@@ -12,7 +12,27 @@ from ..utils.eval_utils import evaluate_ppl_after_block
 from ..utils.load_utils import cache_inputs_and_kwargs, load_tokenizer
 from ..utils.utils import (calculate_ranks, cleanup_memory, find_layers, get_decoder_layers, get_layers_to_factorize,
                            set_seed)
+from ..utils.resume import (resume_state, apply_partial_checkpoint, save_partial, move_to_device,
+                            config_fingerprint)
 from tqdm import tqdm, trange
+
+
+def _block_importance(sublayers, hidden_size, dev):
+    """Output-channel importance for a decoder block (a hidden_size vector) used by the
+    tuning steps. Dense blocks read it off mlp.down_proj / fc2. MoE blocks have no single
+    down projection, so average o_norm across the expert down-projections (down_proj / w2,
+    whose output dim is hidden_size) instead of falling back to uniform. Uniform only if
+    nothing usable is found."""
+    lyr = sublayers.get('mlp.down_proj', sublayers.get('fc2', None))
+    if lyr is not None and hasattr(lyr, 'o_norm'):
+        return lyr.o_norm.to(dev)
+    downs = [m.o_norm for n, m in sublayers.items()
+             if (n.endswith('down_proj') or n.endswith('.w2')) and hasattr(m, 'o_norm')
+             and m.o_norm.numel() == hidden_size and bool(torch.isfinite(m.o_norm).all())]
+    if downs:
+        # nan_to_num is a final guard; a single non-finite expert must not poison the mean.
+        return torch.nan_to_num(torch.stack([d.to(dev) for d in downs]).mean(0))
+    return torch.ones(hidden_size, device=dev)
 
 
 @torch.no_grad()
@@ -36,20 +56,50 @@ def compress_block_recon(model, fp_model, dataloader, quant_config):
     # get relevant blocks/layers
     q_blocks = get_decoder_layers(model)
     fp_blocks = get_decoder_layers(fp_model)
-    layers_to_factorize = get_layers_to_factorize(model.config.model_type)
+    layers_to_factorize = get_layers_to_factorize(model.config.model_type, model)
     # get admm ranks
     admm_ranks = calculate_ranks(model, layers_to_factorize, quant_config)
-    # get kwargs
-    original_inputs, kwargs = cache_inputs_and_kwargs(fp_model, dataloader, dev)
-    kwargs = {k: v.detach() if isinstance(v, torch.Tensor) else v for k, v in kwargs.items()}
-    kwargs['use_cache'] = False
-    if 'past_key_value' in kwargs:
-        kwargs['past_key_value'] = None
-    # get inputs
-    compressed_inputs = original_inputs.clone().detach().cpu()
+
+    # ---- capability report (what will actually be compressed) --------------
+    from ..utils.utils import num_experts_of
+    n_exp = num_experts_of(model.config)
+    kind = f"MoE ({n_exp} experts)" if n_exp else "dense"
+    print(f"[NanoQuant] arch={model.config.model_type} | {kind} | decoder blocks={len(q_blocks)} | "
+          f"factorizing {len(layers_to_factorize)} Linear/block | bits={quant_config['bits']} | "
+          f"router/gates kept in full precision")
+
+    # ---- resume support ----------------------------------------------------
+    # If a per-block checkpoint exists (and its config matches), restore the already-
+    # compressed blocks and the loop carry state, and continue from where we stopped.
+    # Otherwise cache the first-layer inputs/kwargs as usual. (No-op without _resume_path.)
+    resume_path = quant_config.get('_resume_path')
+    cfg_fp = config_fingerprint(quant_config) if resume_path else None
+    rs = resume_state(resume_path, cfg_fp)
+    start_i = 0
+    if rs is not None and 0 < rs.get('next_block', 0) <= len(q_blocks):
+        start_i = rs['next_block']
+        print(f"[RESUME] Restoring {start_i} compressed block(s) from checkpoint; "
+              f"continuing at block {start_i + 1}/{len(q_blocks)}.")
+        apply_partial_checkpoint(model, resume_path, has_mid_scale=(quant_config['admm_type'] == 'dbf'))
+        q_blocks = get_decoder_layers(model)
+        original_inputs = rs['original_inputs']
+        compressed_inputs = rs['compressed_inputs']
+        kwargs = move_to_device(rs['kwargs'], dev)
+        if start_i >= len(q_blocks):
+            print("[RESUME] block reconstruction already complete; proceeding to KD phase.")
+            return model
+    else:
+        # get kwargs
+        original_inputs, kwargs = cache_inputs_and_kwargs(fp_model, dataloader, dev)
+        kwargs = {k: v.detach() if isinstance(v, torch.Tensor) else v for k, v in kwargs.items()}
+        kwargs['use_cache'] = False
+        if 'past_key_value' in kwargs:
+            kwargs['past_key_value'] = None
+        # get inputs
+        compressed_inputs = original_inputs.clone().detach().cpu()
 
     # block reconstruction loop
-    for i in trange(len(q_blocks), desc="Compressing Layers"):
+    for i in trange(start_i, len(q_blocks), initial=start_i, total=len(q_blocks), desc="Compressing Layers"):
         cleanup_memory()
         # move qblock and fp_block to gpu
         q_block = q_blocks[i].to(dev)
@@ -65,17 +115,8 @@ def compress_block_recon(model, fp_model, dataloader, quant_config):
         tuning_inputs = compressed_inputs.clone().detach()
         # get all linear layers
         sublayers = find_layers(q_block)
-        # get importance
-        # Try to get importance from common layer names, fall back to uniform
-        importance_layer = sublayers.get('mlp.down_proj', sublayers.get('fc2', None))
-        if importance_layer is None:
-            # Fallback to uniform importance if expected layer not found
-            importance = torch.ones(model.config.hidden_size, device=dev)
-        elif not hasattr(importance_layer, 'o_norm'):
-            # Fallback if o_norm attribute missing
-            importance = torch.ones(model.config.hidden_size, device=dev)
-        else:
-            importance = importance_layer.o_norm.to(dev)
+        # per-block output-channel importance (handles dense and MoE)
+        importance = _block_importance(sublayers, model.config.hidden_size, dev)
         # move data to GPU
         tuning_inputs = tuning_inputs.to(dev)
         target_outputs = target_outputs.to(dev)
@@ -105,11 +146,14 @@ def compress_block_recon(model, fp_model, dataloader, quant_config):
         # fp_blocks[i+1] input = fp_blocks[i] output
         original_inputs = target_outputs.clone().detach().cpu()
 
-        # use qblock[i] outputs for qblocks[i+1] inputs
+        # use qblock[i] outputs for qblocks[i+1] inputs. Sanitize non-finite values so a
+        # single badly-conditioned block (e.g. an under-calibrated expert) cannot poison
+        # every downstream block's reconstruction target with NaN/Inf. The per-block PPL
+        # still reflects the degradation, so this hardens without hiding the signal.
         with torch.no_grad():
             for j in range(quant_config['num_calib_samples']):
                 batch_input = compressed_inputs[j:j + 1].to(dev)
-                batch_output = q_block(batch_input, **kwargs)[0]
+                batch_output = torch.nan_to_num(q_block(batch_input, **kwargs)[0])
                 compressed_inputs[j:j + 1] = batch_output.cpu().detach()
         q_blocks[i] = q_block.cpu()
 
@@ -118,6 +162,16 @@ def compress_block_recon(model, fp_model, dataloader, quant_config):
 
         test_ppl = evaluate_ppl_after_block(model, model_name=quant_config['model_id'], dev=dev)
         print(f"\t\tBlock {i}: Test Data PPL        = {test_ppl:.3f}")
+
+        # resume checkpoint: compressed blocks 0..i + carry state for block i+1 (atomic, no-op if disabled)
+        if resume_path:
+            save_partial(model, resume_path, {
+                'next_block': i + 1,
+                'config_fp': cfg_fp,
+                'original_inputs': original_inputs.detach().cpu(),
+                'compressed_inputs': compressed_inputs.detach().cpu(),
+                'kwargs': move_to_device(kwargs, 'cpu'),
+            })
 
     return model
 

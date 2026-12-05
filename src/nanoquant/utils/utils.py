@@ -74,8 +74,46 @@ def find_layers(module, layers=None, name=''):
     return res
 
 
-def get_layers_to_factorize(model_type: str) -> list[str]:
-    """Returns a list of sublayers to factorize based on the model architecture."""
+def num_experts_of(config):
+    """Expert count across MoE naming conventions, or None for dense models.
+    Mixtral: num_local_experts; Qwen/OLMoE: num_experts; DeepSeek: n_routed_experts."""
+    return (getattr(config, "num_local_experts", None) or getattr(config, "num_experts", None)
+            or getattr(config, "n_routed_experts", None))
+
+
+def get_layers_to_factorize(model_type: str, model=None) -> list[str]:
+    """Returns a list of sublayers to factorize based on the model architecture.
+
+    Mixture-of-Experts models (Mixtral, Qwen-MoE, OLMoE, DeepSeek-MoE, ...) expose
+    per-expert Linear modules under dynamic names (``...experts.{i}....``) and do not
+    have the dense ``mlp.gate_proj/up_proj/down_proj`` modules the static list below
+    assumes. When ``model`` is supplied and its config declares experts, we enumerate
+    the real Linear modules across the decoder blocks and factorize everything except:
+      * the router/gate  (``out_features == num_experts``), kept full precision, and
+      * scalar gates     (``out_features == 1``, e.g. shared_expert_gate).
+    This covers attention projections + every expert (routed and shared) FFN matrix.
+    """
+    if model is not None:
+        n_exp = num_experts_of(model.config)
+        if n_exp:
+            # Router/gate modules route tokens to experts: tiny, decisive, kept in full
+            # precision. Identify them by the module's own name (last component) OR by
+            # shape (a router emits per-expert logits -> out_features == n_exp; a binary
+            # gate emits 1). Important: the expert FFN weight 'gate_proj' is NOT a router
+            # -- only a bare 'gate' / 'router' is, so match the exact last component.
+            router_names = {"gate", "router", "shared_expert_gate", "wg", "e_score_correction_bias"}
+            seen, ret = set(), []
+            for block in get_decoder_layers(model):
+                for name, lin in find_layers(block).items():
+                    last = name.rsplit(".", 1)[-1]
+                    if last in router_names or lin.out_features in (n_exp, 1):
+                        continue  # router / scalar gate -> keep full precision
+                    if name not in seen:
+                        seen.add(name)
+                        ret.append(name)
+            if ret:
+                return ret
+
     if model_type in ["llama", "mistral", "mixtral", "mobilellm", "qwen3"] or model_type.startswith("gemma"):
         ret = [
             'self_attn.q_proj',
@@ -111,6 +149,10 @@ def get_decoder_layers(model):
         return model.model.decoder.layers
     elif model_type == "gpt2":
         return model.transformer.h
+    # Generic fallback for llama-style decoder stacks (covers most MoE arches:
+    # qwen2_moe, qwen3_moe, olmoe, deepseek_v2/v3, ...) that nest layers at model.model.layers.
+    if hasattr(model, "model") and hasattr(model.model, "layers"):
+        return model.model.layers
     raise AttributeError(f"Could not find decoder layers for model architecture '{model_type}'.")
 
 
