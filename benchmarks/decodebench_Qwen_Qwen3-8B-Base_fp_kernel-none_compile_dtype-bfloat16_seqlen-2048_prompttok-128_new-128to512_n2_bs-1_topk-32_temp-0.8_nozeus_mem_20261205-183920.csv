@@ -1,0 +1,9 @@
+iter,model_name,qmodel_ckpt,batch_size,prompt_tokens_target,seqlen_prompt,max_new_tokens,decode_tokens_per_seq,decode_tokens_total,decode_time_s,decode_tps_total,decode_tps_per_seq,top_k,temperature,dtype,compiled,use_quant_kernels,quant_kernel_type,prefill_time_s_zeus,prefill_energy_j,prefill_energy_per_prompt_token_j,decode_time_s_zeus,decode_energy_j,decode_energy_per_token_j,gpu_mem_peak_alloc_bytes,gpu_mem_peak_reserved_bytes,gpu_mem_peak_alloc_increase_bytes,gpu_mem_peak_reserved_increase_bytes
+1,Qwen/Qwen3-8B-Base,,1,128,128,128,127,127,1.404938,90.395449,90.395449,32,0.8,bfloat16,1,0,,,,,,,,16470755840,16867393536,40899584,0
+2,Qwen/Qwen3-8B-Base,,1,128,128,128,127,127,1.412805,89.892119,89.892119,32,0.8,bfloat16,1,0,,,,,,,,16470755840,16867393536,40899584,0
+3,Qwen/Qwen3-8B-Base,,1,128,128,128,127,127,1.405771,90.341882,90.341882,32,0.8,bfloat16,1,0,,,,,,,,16470755840,16867393536,40899584,0
+AGGREGATE,,,1.000000,128.000000,128.000000,128.000000,127.000000,381,4.223514,90.209243,90.209243,32.000000,0.800000,,1.000000,0.000000,,,,,,,,16470755840,16867393536,40899584,0
+1,Qwen/Qwen3-8B-Base,,1,128,128,512,511,511,6.160666,82.945581,82.945581,32,0.8,bfloat16,1,0,,,,,,,,16533673472,16829644800,40902656,0
+2,Qwen/Qwen3-8B-Base,,1,128,128,512,511,511,6.163764,82.903888,82.903888,32,0.8,bfloat16,1,0,,,,,,,,16533673472,16829644800,40902656,0
+3,Qwen/Qwen3-8B-Base,,1,128,128,512,511,511,6.164236,82.897545,82.897545,32,0.8,bfloat16,1,0,,,,,,,,16533673472,16829644800,40902656,0
+AGGREGATE,,,1.000000,128.000000,128.000000,512.000000,511.000000,1533,18.488666,82.915663,82.915663,32.000000,0.800000,,1.000000,0.000000,,,,,,,,16533673472,16829644800,40902656,0

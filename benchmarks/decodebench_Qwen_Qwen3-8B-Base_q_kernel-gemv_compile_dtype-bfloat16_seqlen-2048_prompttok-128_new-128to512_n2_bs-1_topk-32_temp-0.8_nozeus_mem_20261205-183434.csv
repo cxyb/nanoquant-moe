@@ -1,0 +1,9 @@
+iter,model_name,qmodel_ckpt,batch_size,prompt_tokens_target,seqlen_prompt,max_new_tokens,decode_tokens_per_seq,decode_tokens_total,decode_time_s,decode_tps_total,decode_tps_per_seq,top_k,temperature,dtype,compiled,use_quant_kernels,quant_kernel_type,prefill_time_s_zeus,prefill_energy_j,prefill_energy_per_prompt_token_j,decode_time_s_zeus,decode_energy_j,decode_energy_per_token_j,gpu_mem_peak_alloc_bytes,gpu_mem_peak_reserved_bytes,gpu_mem_peak_alloc_increase_bytes,gpu_mem_peak_reserved_increase_bytes
+1,Qwen/Qwen3-8B-Base,/home/mpericic/nanoquant-test/qwen3-8b-NQ.pt,1,128,128,128,127,127,0.580563,218.753330,218.753330,32,0.8,bfloat16,1,1,gemv,,,,,,,3452947968,3745513472,39949312,0
+2,Qwen/Qwen3-8B-Base,/home/mpericic/nanoquant-test/qwen3-8b-NQ.pt,1,128,128,128,127,127,0.578217,219.640621,219.640621,32,0.8,bfloat16,1,1,gemv,,,,,,,3452947968,3745513472,39949312,0
+3,Qwen/Qwen3-8B-Base,/home/mpericic/nanoquant-test/qwen3-8b-NQ.pt,1,128,128,128,127,127,0.580387,218.819468,218.819468,32,0.8,bfloat16,1,1,gemv,,,,,,,3452947968,3745513472,39949312,0
+AGGREGATE,,,1.000000,128.000000,128.000000,128.000000,127.000000,381,1.739167,219.070394,219.070394,32.000000,0.800000,,1.000000,1.000000,,,,,,,,3452947968,3745513472,39949312,0
+1,Qwen/Qwen3-8B-Base,/home/mpericic/nanoquant-test/qwen3-8b-NQ.pt,1,128,128,512,511,511,2.881874,177.315158,177.315158,32,0.8,bfloat16,1,1,gemv,,,,,,,3511327232,3747610624,40902656,0
+2,Qwen/Qwen3-8B-Base,/home/mpericic/nanoquant-test/qwen3-8b-NQ.pt,1,128,128,512,511,511,2.880924,177.373649,177.373649,32,0.8,bfloat16,1,1,gemv,,,,,,,3511327232,3747610624,40902656,0
+3,Qwen/Qwen3-8B-Base,/home/mpericic/nanoquant-test/qwen3-8b-NQ.pt,1,128,128,512,511,511,2.874221,177.787327,177.787327,32,0.8,bfloat16,1,1,gemv,,,,,,,3511327232,3747610624,40902656,0
+AGGREGATE,,,1.000000,128.000000,128.000000,512.000000,511.000000,1533,8.637019,177.491794,177.491794,32.000000,0.800000,,1.000000,1.000000,,,,,,,,3511327232,3747610624,40902656,0

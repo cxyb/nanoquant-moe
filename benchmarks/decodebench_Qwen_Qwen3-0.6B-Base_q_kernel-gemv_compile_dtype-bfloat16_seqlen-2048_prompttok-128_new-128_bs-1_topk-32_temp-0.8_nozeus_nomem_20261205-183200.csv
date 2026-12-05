@@ -1,0 +1,4 @@
+iter,model_name,qmodel_ckpt,batch_size,prompt_tokens_target,seqlen_prompt,max_new_tokens,decode_tokens_per_seq,decode_tokens_total,decode_time_s,decode_tps_total,decode_tps_per_seq,top_k,temperature,dtype,compiled,use_quant_kernels,quant_kernel_type,prefill_time_s_zeus,prefill_energy_j,prefill_energy_per_prompt_token_j,decode_time_s_zeus,decode_energy_j,decode_energy_per_token_j,gpu_mem_peak_alloc_bytes,gpu_mem_peak_reserved_bytes,gpu_mem_peak_alloc_increase_bytes,gpu_mem_peak_reserved_increase_bytes
+1,Qwen/Qwen3-0.6B-Base,/home/mpericic/nanoquant-test/qwen3-0.6b-NQ.pt,1,128,128,128,127,127,0.461277,275.322917,275.322917,32,0.8,bfloat16,1,1,gemv,,,,,,,,,,
+2,Qwen/Qwen3-0.6B-Base,/home/mpericic/nanoquant-test/qwen3-0.6b-NQ.pt,1,128,128,128,127,127,0.461346,275.281370,275.281370,32,0.8,bfloat16,1,1,gemv,,,,,,,,,,
+AGGREGATE,,,1.000000,128.000000,128.000000,128.000000,127.000000,254,0.922623,275.302046,275.302046,32.000000,0.800000,,1.000000,1.000000,,,,,,,,,,,
