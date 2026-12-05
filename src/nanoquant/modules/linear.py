@@ -173,15 +173,20 @@ class NanoQuantLinear(nn.Module):
             delattr(self, "U")
             delattr(self, "V")
             self.kernel_forward = get_kernel_function("nanoquant", dtype, kernel_type="dynamic")
+            def _ge(k, d):
+                try:
+                    return int(os.environ.get(k, d))
+                except Exception:
+                    return d
             self.kernel_kwargs = {
-                "num_thread_stage1": 128,
-                "num_thread_stage2": 128,
-                "num_row_per_warp_stage1": 2,
-                "num_row_per_warp_stage2": 2,
-                "num_acc_stage1": 1,
-                "num_acc_stage2": 1,
-                "num_pipeline_stage1": 8,
-                "num_pipeline_stage2": 8,
+                "num_thread_stage1": _ge("NQ_TH1", 128),
+                "num_thread_stage2": _ge("NQ_TH2", 128),
+                "num_row_per_warp_stage1": _ge("NQ_RPW1", 2),
+                "num_row_per_warp_stage2": _ge("NQ_RPW2", 2),
+                "num_acc_stage1": _ge("NQ_ACC1", 1),
+                "num_acc_stage2": _ge("NQ_ACC2", 1),
+                "num_pipeline_stage1": _ge("NQ_PIPE1", 8),
+                "num_pipeline_stage2": _ge("NQ_PIPE2", 8),
             }
         elif kernel_type == "gemm":
             if self.scale_mid is None:

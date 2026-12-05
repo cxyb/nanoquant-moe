@@ -40,10 +40,11 @@ def get_nvcc_args():
         "-O3",
         "--use_fast_math",
         "-std=c++17",
+        "-lineinfo",
         "-t", "32",
     ] + get_arch_list()
 
-    ccbin = _find_compiler()
+    ccbin = os.environ.get("NQ_NVCC_CCBIN") or _find_compiler()
     if ccbin:
         nvcc.append(f"-ccbin={ccbin}")
     else:

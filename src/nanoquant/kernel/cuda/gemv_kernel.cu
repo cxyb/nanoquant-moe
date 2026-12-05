@@ -9,6 +9,9 @@
 
 #include <type_traits>
 #include <optional>
+#include <unordered_map>
+#include <utility>
+#include <cstdint>
 
 #include "cuda_utils.cuh"
 #include "meta_utils.h"

@@ -197,12 +197,22 @@ __device__ inline void cp_async4(void* smem_ptr, const void* glob_ptr) {
 __device__ inline void cp_async4_stream(void* smem_ptr, const void* glob_ptr) {
     const int BYTES = 16;
     uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    // NOTE(sm_120/Blackwell): the L2 cache-hint variant below triggers an illegal
+    // instruction on sm_120 (createpolicy / cp.async...L2::cache_hint unsupported).
+    // The cache hint is only an L2 eviction optimization for the read-once weights;
+    // fall back to the plain cp.async (functionally identical) so the kernel runs on Blackwell.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], %2;\n" :: "r"(smem), "l"(glob_ptr), "n"(BYTES)
+    );
+#else
     asm volatile(
         "{\n"
         "   .reg .b64 p;\n"
         "   createpolicy.fractional.L2::evict_first.b64 p, 1.0; \n"
         "   cp.async.cg.shared.global.L2::cache_hint [%0], [%1], %2, p;\n"
         "}\n" ::"r"(smem), "l"(glob_ptr), "n"(BYTES));
+#endif
 }
 
 // Async copy fence.
