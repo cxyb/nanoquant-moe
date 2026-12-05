@@ -1,3 +1,11 @@
+<!-- FORK NOTICE -->
+> ### Fork notice
+> This repository is a **community derivative** of [SamsungLabs/NanoQuant](https://github.com/SamsungLabs/NanoQuant) (Apache-2.0) — **not** an official Samsung release and **not** affiliated with or endorsed by Samsung Electronics. It adds **Mixture-of-Experts support**, factorizer robustness, and **resumable compression**, and makes the CUDA kernels build on **consumer Blackwell (sm_120)** GPUs. These additions were implemented by **Claude (Opus 4.8) via Claude Code**.
+>
+> The NanoQuant algorithm, paper, and all original source are the work of the Samsung authors credited below; their per-file copyright headers and the Apache-2.0 `LICENSE`/`NOTICE` are retained in full. Modifications are listed in **[CHANGES.md](CHANGES.md)**; MoE usage is documented in **[MOE_SUPPORT.md](MOE_SUPPORT.md)**.
+
+---
+
 <h1>NanoQuant: Efficient Sub-1-Bit Quantization<br>of Large Language Models</h1>
 <h4>Authors: <a href="mailto:c42.hyochan@samsung.com">Hyochan Chong</a><sup>*</sup>, <a href="mailto:dongkyu.k@samsung.com">Dongkyu Kim</a><sup>*,&dagger;</sup>, <a href="mailto:c046385.kim@samsung.com">Changdong Kim</a>, <a href="mailto:manner.choi@samsung.com">Minseop Choi</a></h4>
 <p><sup>*</sup>Equal Contribution, <sup>&dagger;</sup>Corresponding Author</p>
