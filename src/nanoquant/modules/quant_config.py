@@ -38,6 +38,10 @@ def NanoQuantConfig(
     model_kd_lr: float = 1e-5,
     model_kd_batch_size: int = 1,
     model_kd_epochs: int = 8,
+    # speed / monitoring
+    group_experts: bool = False,
+    admm_batch_size: int = 32,
+    block_ppl_every: int = 0,
 ) -> dict:
     return {
         # model id
@@ -76,4 +80,8 @@ def NanoQuantConfig(
         "model_kd_lr": model_kd_lr,
         "model_kd_batch_size": model_kd_batch_size,
         "model_kd_epochs": model_kd_epochs,
+        # speed / monitoring
+        "group_experts": group_experts,
+        "admm_batch_size": admm_batch_size,
+        "block_ppl_every": block_ppl_every,
     }

@@ -13,25 +13,35 @@ if torch.cuda.is_available():
 RHO_SCHEDULER_REGISTRY = {}
 
 
+# All routines below accept an optional leading batch dimension: a stack of same-shaped
+# matrices is factorized in one pass (batched Cholesky / matmul). Random draws are made
+# once and shared across the stack, so a batched call reproduces what separate calls
+# under the same seed would compute.
+
+
 @torch.no_grad()
 def power_iteration(A, num_iters=5):
     """
-    Power iteration for top singular triplet (u, sigma, v) of A.
+    Power iteration for top singular triplet (u, sigma, v) of A (..., m, n).
+    sigma keeps a trailing singleton dim.
     """
-    n = A.shape[1]
+    n = A.shape[-1]
     v = torch.randn(n, device=A.device, dtype=A.dtype)
-    v = v / torch.norm(v)
+    v = (v / torch.norm(v)).expand(*A.shape[:-2], n)
+
+    def mv(M, x):
+        return (M @ x.unsqueeze(-1)).squeeze(-1)
 
     At = A.mT  # view; reuse
     for _ in range(num_iters):
-        u = torch.mv(A, v)
-        u = u / u.norm()
+        u = mv(A, v)
+        u = u / u.norm(dim=-1, keepdim=True)
 
-        v = torch.mv(At, u)
-        v = v / v.norm()
+        v = mv(At, u)
+        v = v / v.norm(dim=-1, keepdim=True)
 
-    u_unnorm = torch.mv(A, v)
-    sigma = torch.norm(u_unnorm)
+    u_unnorm = mv(A, v)
+    sigma = u_unnorm.norm(dim=-1, keepdim=True)
     u = u_unnorm / sigma
     return u, sigma, v
 
@@ -55,8 +65,25 @@ def rank1_approx(W, inner_iters=5, eps=1e-12):
     Rank-1 approximation using SVID results.
     """
     u, v, Sg = svid(W, inner_iters, eps)
-    apx = torch.outer(u, v)
+    apx = u.unsqueeze(-1) * v.unsqueeze(-2)
     return apx * Sg
+
+
+def _diag(M):
+    return M.diagonal(dim1=-2, dim2=-1)
+
+
+@torch.no_grad()
+def _solve_singular(system_matrix, rhs, eps):
+    """Solve one non-SPD system: escalate a diagonal ridge, then an SVD pseudo-inverse."""
+    base = _diag(system_matrix).mean().abs().clamp(min=eps)
+    for mult in (1e-3, 1e-1, 1.0, 10.0):
+        M = system_matrix.clone()
+        _diag(M).add_(base * mult)
+        L, info = torch.linalg.cholesky_ex(M, upper=False)
+        if info.item() == 0:
+            return torch.cholesky_solve(rhs, L, upper=False)
+    return torch.linalg.pinv(system_matrix) @ rhs
 
 
 @torch.no_grad()
@@ -71,37 +98,30 @@ def _admm_solve_step(X, Y, Z, U, rho, reg, eps=1e-12):
     X, Y, Z, U = (torch.nan_to_num(t.to(torch.float32)) for t in (X, Y, Z, U))
 
     Xt = X.mT  # view, no materialization
-    system_matrix = Xt @ X  # (k,k)
+    system_matrix = Xt @ X  # (..., k, k)
     system_matrix = 0.5 * (system_matrix + system_matrix.mT)
 
     # stabilizer on diagonal
-    diag_mean = system_matrix.diagonal().mean().abs()
+    diag_mean = _diag(system_matrix).mean(dim=-1, keepdim=True).abs()
     stabilizer = torch.clamp(rho * diag_mean + reg, min=eps)
-    system_matrix.diagonal().add_(stabilizer)
+    _diag(system_matrix).add_(stabilizer)
 
     rhs = (Xt @ Y) + rho * (Z - U)
 
     # Fast path: cholesky_ex gives info instead of exception
     L, info = torch.linalg.cholesky_ex(system_matrix, upper=False)
+    Factor = torch.cholesky_solve(rhs, L, upper=False)
 
-    if info.item() == 0:
-        Factor = torch.cholesky_solve(rhs, L, upper=False)
-    else:
-        # The system is not SPD -- typically rank-deficient (a rarely/never-routed
-        # expert gives a singular Gram matrix). torch.linalg.solve would raise here,
-        # so escalate a diagonal ridge, then fall back to an SVD pseudo-inverse
-        # (CUDA-safe, tolerates singular systems) as a last resort. Never crash.
-        base = system_matrix.diagonal().mean().abs().clamp(min=eps)
-        Factor = None
-        for mult in (1e-3, 1e-1, 1.0, 10.0):
-            M = system_matrix.clone()
-            M.diagonal().add_(base * mult)
-            L2, info2 = torch.linalg.cholesky_ex(M, upper=False)
-            if info2.item() == 0:
-                Factor = torch.cholesky_solve(rhs, L2, upper=False)
-                break
-        if Factor is None:
-            Factor = torch.linalg.pinv(system_matrix) @ rhs
+    if bool((info != 0).any()):
+        # A system is not SPD -- typically rank-deficient (a rarely/never-routed expert
+        # gives a singular Gram matrix). torch.linalg.solve would raise here, so those
+        # systems are re-solved one by one with a ridge / pseudo-inverse. Never crash.
+        if info.ndim == 0:
+            Factor = _solve_singular(system_matrix, rhs, eps)
+        else:
+            for idx in (info != 0).nonzero().tolist():
+                idx = tuple(idx)
+                Factor[idx] = _solve_singular(system_matrix[idx], rhs[idx], eps)
 
     return torch.nan_to_num(Factor).to(orig_dtype)
 
@@ -122,7 +142,9 @@ def factorize_admm_nanoquant(
 ):
     """
     Decomposes the weight matrix W into two binary matrices A and B using ADMM.
-    Assumes W has the shape (out_features, in_features).
+    Assumes W has the shape (out_features, in_features), or (batch, out_features,
+    in_features) for a stack of same-shaped matrices (i_norm / o_norm then carry the
+    same leading batch dimension, and so does every returned tensor).
     Post-processing extracts Scales and Binary-compatible float matrices based on
     Mean Magnitude extraction (Scale-Binary-Binary-Scale).
 
@@ -140,6 +162,12 @@ def factorize_admm_nanoquant(
                        ['cubic', 'linear', 'logistic', 'exp_decay', 'exp_growth']
         print_admm_steps: Whether to print intermediate ADMM steps
     """
+    if W.ndim == 2:
+        results = factorize_admm_nanoquant(W.unsqueeze(0), i_norm.unsqueeze(0), o_norm.unsqueeze(0), mid_rank,
+                                           outer_iters, inner_iters, reg, is_transpose, eps, rho_scheduler,
+                                           print_admm_steps)
+        return {k: v[0] for k, v in results.items()}
+
     if is_transpose:
         results = factorize_admm_nanoquant(W.mT, o_norm, i_norm, mid_rank, outer_iters, inner_iters, reg, False, eps,
                                            rho_scheduler, print_admm_steps)
@@ -154,15 +182,15 @@ def factorize_admm_nanoquant(
         }
 
     device = W.device
-    out_features, in_features = W.shape
+    batch, out_features, in_features = W.shape
 
-    norm_i = i_norm.sqrt().clamp(eps)
-    norm_o = o_norm.sqrt().clamp(eps).unsqueeze(1)
-    W_norm = W * norm_i.unsqueeze(0) * norm_o
+    norm_i = i_norm.sqrt().clamp(eps).unsqueeze(-2)  # (b, 1, in)
+    norm_o = o_norm.sqrt().clamp(eps).unsqueeze(-1)  # (b, out, 1)
+    W_norm = W * norm_i * norm_o
 
     # we remove SVD-based init, since random init is (1) faster (2) shows on-par or better performance
-    A_ls = torch.randn((out_features, mid_rank), device=device, dtype=W.dtype)
-    B_ls = torch.randn((mid_rank, in_features), device=device, dtype=W.dtype)
+    A_ls = torch.randn((out_features, mid_rank), device=device, dtype=W.dtype).expand(batch, -1, -1)
+    B_ls = torch.randn((mid_rank, in_features), device=device, dtype=W.dtype).expand(batch, -1, -1)
 
     A_z, B_z = A_ls, B_ls
     if outer_iters > 0:
@@ -182,13 +210,13 @@ def factorize_admm_nanoquant(
         rho = rho_scheduler_func(itt / outer_iters)
 
         # 1) X-update
-        mid_norm_b = B_z.norm(dim=1).clamp(eps)
-        X_A = B_z.mT / mid_norm_b  # (in, mid)
+        mid_norm_b = B_z.norm(dim=-1).clamp(eps).unsqueeze(-2)  # (b, 1, mid)
+        X_A = B_z.mT / mid_norm_b  # (b, in, mid)
         # W_norm.T uses view; keep it
         A_ls = _admm_solve_step(X_A, W_norm.mT, A_z.mT, A_u.mT, rho, reg, eps).mT
 
-        mid_norm_a = A_z.norm(dim=0).clamp(eps)
-        X_B = A_z / mid_norm_a  # (out, mid)
+        mid_norm_a = A_z.norm(dim=-2, keepdim=True).clamp(eps)  # (b, 1, mid)
+        X_B = A_z / mid_norm_a  # (b, out, mid)
         B_ls = _admm_solve_step(X_B, W_norm, B_z, B_u, rho, reg, eps)
 
         # 2) Z-update
@@ -211,9 +239,8 @@ def factorize_admm_nanoquant(
                 s_B = torch.norm(rho * (B_z - B_z_old)).item()
                 dual_res = s_A + s_B
 
-                mid = B_z.norm(dim=1).clamp(eps)
-                # (A_z / mid) @ B_z  ->  F.linear(A_z / mid, B_z.T)
-                pred = F.linear(A_z / mid, B_z.mT)
+                mid = B_z.norm(dim=-1).clamp(eps).unsqueeze(-2)
+                pred = (A_z / mid) @ B_z
                 curr_loss = (W_norm - pred).norm().item()
                 normalized_err = (curr_loss**2) / (W_norm.norm()**2).clamp(eps)
 
@@ -224,20 +251,14 @@ def factorize_admm_nanoquant(
             B_z_old.copy_(B_z)
 
     # Final export
-    A_final_unbalanced = A_z / norm_o
-    B_final_unbalanced = B_z / norm_i
-
-    A_latent = (A_ls + A_u) / norm_o
-    B_latent = (B_ls + B_u) / norm_i
-
     A_unbalanced = A_z / norm_o
     B_unbalanced = B_z / norm_i
 
     A_latent_unb = (A_ls + A_u) / norm_o
     B_latent_unb = (B_ls + B_u) / norm_i
 
-    norm_A = A_unbalanced.norm().clamp(eps)
-    norm_B = B_unbalanced.norm().clamp(eps)
+    norm_A = A_unbalanced.norm(dim=(-2, -1), keepdim=True).clamp(eps)
+    norm_B = B_unbalanced.norm(dim=(-2, -1), keepdim=True).clamp(eps)
     balance_factor = (norm_B / norm_A).sqrt()
 
     A_final = A_unbalanced * balance_factor
@@ -247,21 +268,20 @@ def factorize_admm_nanoquant(
 
     scale_factor = 1.0
     if outer_iters > 0:
-        scale_factor = 1.0 / A_z.norm(dim=0).clamp(eps)
+        scale_factor = 1.0 / A_z.norm(dim=-2, keepdim=True).clamp(eps)
     A_final = A_final * scale_factor
 
-    scale_pre = B_final.abs().mean(dim=0).view(1, -1)
-    scale_post = A_final.abs().mean(dim=1).view(1, -1)
+    scale_pre = B_final.abs().mean(dim=-2, keepdim=True)  # (b, 1, in)
+    scale_post = A_final.abs().mean(dim=-1).unsqueeze(-2)  # (b, 1, out)
 
-    # W_final = A_final @ B_final  -> F.linear(A_final, B_final.T)
-    W_final = F.linear(A_final, B_final.mT)
+    W_final = A_final @ B_final
 
     return {
         "W_final": W_final,
-        "A": A_final.mT,  # (mid, out)
-        "B": B_final,  # (mid, in)
-        "A_latent": A_latent.mT,  # (mid, out)
-        "B_latent": B_latent,  # (mid, in)
+        "A": A_final.mT,  # (b, mid, out)
+        "B": B_final,  # (b, mid, in)
+        "A_latent": A_latent.mT,  # (b, mid, out)
+        "B_latent": B_latent,  # (b, mid, in)
         "scale_pre": scale_pre,
         "scale_post": scale_post,
     }

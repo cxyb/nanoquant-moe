@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "NanoQuant: Efficient Sub-1-Bit Quantization of Large Language Models"
 readme = "README.md"
 license = {text = "Apache-2.0"}
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = [
     "accelerate>=0.20.0",
     "cut_cross_entropy>=25.1.1",
@@ -19,7 +19,7 @@ dependencies = [
     "optimum>=1.27.0",
     "torch>=2.6.0",
     "tqdm>=4.60.0",
-    "transformers==4.51.3",
+    "transformers>=5.27.0",
     "zeus-ml",
 ]
 

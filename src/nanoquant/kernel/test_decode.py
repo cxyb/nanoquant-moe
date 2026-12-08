@@ -387,7 +387,7 @@ def build_compiled_decode_step(model):
     def decode_logits_step(cur_token: torch.Tensor, past_kv, cache_position: torch.Tensor):
         logits = model(
             cur_token.to(dtype=torch.long),
-            past_key_values=past_kv,
+            cache=past_kv,
             cache_position=cache_position.to(dtype=torch.long),
             use_cache=True,
         )[0]
@@ -409,7 +409,7 @@ def build_compiled_decode_step(model):
 def decode_one_tokens(model, cur_token, past_kv, cache_position, top_k: int = 5, temperature: float = 0.6):
     logits = model(
         cur_token.to(dtype=torch.long),
-        past_key_values=past_kv,
+        cache=past_kv,
         cache_position=cache_position.to(dtype=torch.long),
         use_cache=True,
     )[0]
@@ -419,7 +419,8 @@ def decode_one_tokens(model, cur_token, past_kv, cache_position, top_k: int = 5,
 
 def make_cache(model, batch_size: int, max_cache_len: int, device, dtype):
     from transformers import StaticCache
-    return StaticCache(model.config, batch_size, max_cache_len, layer_device_map=None, device=device, dtype=dtype)
+    # transformers 5.x: the cache sizes itself (batch, device, dtype) on first use
+    return StaticCache(config=model.config, max_cache_len=max_cache_len)
 
 
 def _sdpa_ctx(device):
@@ -534,7 +535,7 @@ def generate(
     # Ensure cache is big enough AND batch-size compatible
     needed = int(seq_length + max_new_tokens)
     cache_bs = getattr(past_kv, "batch_size", batch_size) if past_kv is not None else batch_size
-    cache_len = getattr(past_kv, "max_cache_len", 0) if past_kv is not None else 0
+    cache_len = int(past_kv.get_max_length() or 0) if past_kv is not None else 0
 
     if (past_kv is None) or (cache_len < needed) or (cache_bs != batch_size):
         past_kv = make_cache(model, batch_size, needed, device, dtype)
@@ -550,7 +551,7 @@ def generate(
     try:
         logits = model(
             **inputs,
-            past_key_values=past_kv,
+            cache=past_kv,
             cache_position=cache_position_prefill,
             use_cache=True,
         )[0]
@@ -1236,7 +1237,7 @@ if __name__ == "__main__":
     else:
         model = AutoModelForCausalLM.from_pretrained(
             args.model_name,
-            torch_dtype=dtype,
+            dtype=dtype,
             attn_implementation="sdpa",
             low_cpu_mem_usage=True,
             trust_remote_code=True,

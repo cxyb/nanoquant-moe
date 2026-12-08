@@ -24,12 +24,13 @@ ROUTER_LASTNAMES = {"gate", "router", "shared_expert_gate", "wg"}
 def _build(cfg):
     """Instantiate a config; prefer meta init, fall back to real weights."""
     from transformers import AutoModelForCausalLM
+    from nanoquant.utils.hybrid import prepare_model  # per-expert Linears on transformers 5.x
     try:
         from accelerate import init_empty_weights
         with init_empty_weights():
-            return AutoModelForCausalLM.from_config(cfg)
+            return prepare_model(AutoModelForCausalLM.from_config(cfg))
     except Exception:
-        return AutoModelForCausalLM.from_config(cfg)
+        return prepare_model(AutoModelForCausalLM.from_config(cfg))
 
 
 def _classify(model):
@@ -83,9 +84,10 @@ def test_deepseek_v3_enumeration_mixed_and_shared():
                            num_attention_heads=4, n_routed_experts=8, n_shared_experts=1,
                            num_experts_per_tok=2, n_group=1, topk_group=1, q_lora_rank=16,
                            kv_lora_rank=16, qk_rope_head_dim=8, qk_nope_head_dim=8, v_head_dim=16,
-                           max_position_embeddings=512, torch_dtype=torch.float32)
+                           max_position_embeddings=512, dtype=torch.float32)
     from transformers import AutoModelForCausalLM
-    m = AutoModelForCausalLM.from_config(cfg)  # real weights (meta init trips on this config)
+    from nanoquant.utils.hybrid import prepare_model
+    m = prepare_model(AutoModelForCausalLM.from_config(cfg))  # real weights (meta init trips on this config)
     n_exp, sel, experts, attn, shared, routers = _classify(m)
     blocks = get_decoder_layers(m)
     dense0 = {n for n in find_layers(blocks[0]) if n.rsplit(".", 1)[-1] in ("gate_proj", "up_proj", "down_proj")}
@@ -104,7 +106,8 @@ def test_gate_proj_not_treated_as_router():
                               num_key_value_heads=2, num_experts=4, num_experts_per_tok=2,
                               decoder_sparse_step=1))
     sel = set(get_layers_to_factorize(m.config.model_type, m))
-    assert any(n.endswith("gate_proj") for n in sel), "gate_proj (expert weight) must be selected"
+    # transformers 5.x fuses the expert gate_proj/up_proj into gate_up_proj
+    assert any(n.endswith(("gate_proj", "gate_up_proj")) for n in sel), "gate_proj (expert weight) must be selected"
     assert not any(n.rsplit(".", 1)[-1] == "gate" for n in sel), "bare gate (router) must be excluded"
 
 

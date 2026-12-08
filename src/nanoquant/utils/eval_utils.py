@@ -87,6 +87,9 @@ def evaluate_ppl(model, testenc, dev, dataset_name, args=None, verbose=True):
     return ppl.item()
 
 
+_TEST_LOADER_CACHE = {}
+
+
 @torch.no_grad()
 def evaluate_ppl_after_block(model, model_name, dev, get_test_ppl=True):
     """
@@ -97,9 +100,12 @@ def evaluate_ppl_after_block(model, model_name, dev, get_test_ppl=True):
 
     # Evaluate PPL on the test dataset
     if get_test_ppl:
-        from ..utils.data_utils import get_test_loaders
-        _, test_loader = get_test_loaders("wikitext2", model_name=model_name, seqlen=model.seqlen)
-        test_ppl = evaluate_ppl(model, test_loader, dev, "wikitext2", None, verbose=False)
+        # tokenizing the test set is the same every block; do it once per (model, seqlen)
+        key = (model_name, model.seqlen)
+        if key not in _TEST_LOADER_CACHE:
+            from ..utils.data_utils import get_test_loaders
+            _TEST_LOADER_CACHE[key] = get_test_loaders("wikitext2", model_name=model_name, seqlen=model.seqlen)[1]
+        test_ppl = evaluate_ppl(model, _TEST_LOADER_CACHE[key], dev, "wikitext2", None, verbose=False)
 
     return test_ppl
 

@@ -26,7 +26,7 @@ from transformers import HfArgumentParser
 from .modules.hub import NanoQuantConfigDataclass, NanoQuantModel
 from .utils.eval_utils import evaluate_model
 from .utils.load_utils import load_tokenizer
-from .utils.utils import cleanup_memory
+from .utils.utils import cleanup_memory, default_device
 
 
 @dataclass
@@ -94,7 +94,18 @@ class TuneArguments:
     fact_epochs: int = field(default=8, metadata={"help": "Epochs for factorized tuning"})
     tune_model: bool = field(default=True, metadata={"help": "Perform model-level KD tuning"})
     model_kd_lr: float = field(default=1e-5, metadata={"help": "LR for model knowledge distillation"})
-    model_kd_batch_size: int = field(default=1, metadata={"help": "Batch size for model KD"})
+    model_kd_batch_size: int = field(default=1, metadata={"help": "Samples per optimizer step in model KD"})
+    model_kd_epochs: int = field(default=8, metadata={"help": "Epochs for model KD"})
+    group_experts: bool = field(
+        default=False,
+        metadata={"help": "MoE: tune and factorize the experts of a block together, per role, instead of one by "
+                  "one. Several times faster; cost some quality on small test models (see MOE_SUPPORT.md)"},
+    )
+    admm_batch_size: int = field(default=32, metadata={"help": "Same-shaped matrices factorized per ADMM batch"})
+    block_ppl_every: int = field(
+        default=0,
+        metadata={"help": "Evaluate full-model wikitext2 PPL every N compressed blocks (0 = off)"},
+    )
 
 
 @dataclass
@@ -167,6 +178,10 @@ def main():
         tune_model=tune_args.tune_model,
         model_kd_lr=tune_args.model_kd_lr,
         model_kd_batch_size=tune_args.model_kd_batch_size,
+        model_kd_epochs=tune_args.model_kd_epochs,
+        group_experts=tune_args.group_experts,
+        admm_batch_size=tune_args.admm_batch_size,
+        block_ppl_every=tune_args.block_ppl_every,
     )
 
     if model_args.from_hub:
@@ -194,7 +209,7 @@ def main():
 
     model.eval()
     if not loaded_from_hub:
-        model = model.cuda()
+        model = model.to(default_device())
 
     tokenizer = load_tokenizer(model_args.model_id)
 

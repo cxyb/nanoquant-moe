@@ -20,7 +20,7 @@ def get_calib_loader(dataset_path, tokenizer, n_samples=128, seed=0, seqlen=2048
     """
     Creates a dataloader for calibration.
     """
-    if type(dataset_path) == "str":
+    if isinstance(dataset_path, str):
         print(f"Loading dataset from disk: {dataset_path}")
         ds = datasets.load_from_disk(dataset_path)
     else:

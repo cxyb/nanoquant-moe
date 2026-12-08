@@ -35,11 +35,12 @@ import torch.nn as nn
 from huggingface_hub import (PyTorchModelHubMixin, create_repo, snapshot_download)
 from transformers import AutoConfig, AutoModelForCausalLM
 
-from ..core.compress_model import compress_block_recon, compress_model_recon
+from ..core.compress_model import cache_teacher, compress_block_recon, compress_model_recon
 from ..core.importance import collect_stats, get_shrunk_stats, register_stats
 from ..modules.linear import NanoQuantLinear
 from ..utils.data_utils import get_calib_loader, prepare_dataset
 from ..utils.load_utils import (get_compressed_state_dict, load_compressed_model, load_model, load_tokenizer)
+from ..utils.utils import default_device
 
 
 @dataclass
@@ -81,6 +82,10 @@ class NanoQuantConfigDataclass:
     model_kd_lr: float = 1e-5
     model_kd_batch_size: int = 1
     model_kd_epochs: int = 8
+    # speed / monitoring
+    group_experts: bool = False
+    admm_batch_size: int = 32
+    block_ppl_every: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -173,7 +178,7 @@ class NanoQuantModel(nn.Module, PyTorchModelHubMixin):
 
         # Update and save model config with auto_map
         model_config = dict(self.model.config)
-        model_config["auto_map"] = {"AutoModelForCausalLM": "src.modules.hub.NanoQuantModel"}
+        model_config["auto_map"] = {"AutoModelForCausalLM": "nanoquant.modules.hub.NanoQuantModel"}
 
         # Add quantization params to config for auto-detection
         for key, value in self._nanoquant_config.to_dict().items():
@@ -333,8 +338,9 @@ class NanoQuantModel(nn.Module, PyTorchModelHubMixin):
 
         # Load model and fp_model
         device_map = quant_dict.get('device_map', 'cpu')
+        # One copy of the model: each block's full-precision reference is a copy of the block
+        # taken just before it is compressed, and the KD teacher is cached up front.
         model = load_model(model_id, quant_dict['seqlen'], device_map=device_map)
-        fp_model = load_model(model_id, quant_dict['seqlen'], device_map=device_map)
 
         # Load dataloader
         data = prepare_dataset(model_id, quant_dict)
@@ -342,18 +348,21 @@ class NanoQuantModel(nn.Module, PyTorchModelHubMixin):
         dataloader = get_calib_loader(data, tokenizer, quant_dict['num_calib_samples'], quant_dict['seed'],
                                       quant_dict['seqlen'])
 
+        # KD teacher outputs, taken while the model is still full precision
+        teacher = cache_teacher(model, dataloader) if quant_config.tune_model else None
+
         # Get importance via calibration
-        raw_stats = collect_stats(model, dataloader, "cuda", strategy=quant_dict['calib_strategy'])
+        raw_stats = collect_stats(model, dataloader, default_device(), strategy=quant_dict['calib_strategy'])
         shrunk_stats = get_shrunk_stats(raw_stats, shrinkage=quant_dict['calib_shrinkage'])
         model = register_stats(model, shrunk_stats)
 
         # Compress the model
-        model = compress_block_recon(model, fp_model, dataloader, quant_dict)
+        model = compress_block_recon(model, None, dataloader, quant_dict)
         
         # Model-level KD tuning (only if enabled)
         if quant_config.tune_model:
             logger.info("Performing model-level KD tuning...")
-            model = compress_model_recon(model, fp_model, dataloader, quant_dict)
+            model = compress_model_recon(model, teacher, dataloader, quant_dict)
 
         return model
 

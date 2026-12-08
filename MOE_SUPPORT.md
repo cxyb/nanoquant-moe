@@ -10,10 +10,12 @@ long compress resumable. It is additive: dense models behave exactly as before.
 |-------|----------|--------|
 | Dense | Llama, Mistral, Qwen3, Gemma, OPT | supported (unchanged) |
 | Pure MoE | Mixtral, Qwen3-MoE, OLMoE, DeepSeek-V3 (routed + shared experts, dense-then-MoE) | **supported** |
-| Hybrid MoE + linear-attention/SSM | Qwen4 (`qwen4exp`), Qwen3.5 (`qwen3_5`) | **not supported** (needs SSM-layer handling + state-threaded block I/O; also not loadable on the pinned transformers) |
+| Hybrid MoE + linear attention | Qwen4 (`qwen4`, `qwen4_exp`, `qwen4_moe`) | **supported, verified on tiny models only** — see [QWEN4_SUPPORT.md](QWEN4_SUPPORT.md); needs transformers >= 5.27 |
+| Hybrid MoE + linear attention | Qwen3.5 (`qwen3_5`) | **not supported** |
 
-Unsupported hybrids are not silently mis-compressed — the SSM internals would need
-explicit handling before they could be enabled.
+On transformers 5.x, MoE experts are stacked tensors; they are rebuilt as per-expert
+Linears at load time (see QWEN4_SUPPORT.md). A model that skipped that step is refused
+rather than silently compressed without its experts.
 
 ## What a MoE compress does
 
@@ -41,24 +43,45 @@ python -m nanoquant.main \
 At startup it prints a capability report, e.g.:
 `[NanoQuant] arch=olmoe | MoE (64 experts) | decoder blocks=16 | factorizing 196 Linear/block | bits=1.0 | router/gates kept in full precision`
 
+## Speed: expert groups and batched ADMM
+
+The experts of a block run in parallel, so they do not have to be compressed one at a time:
+
+* **Expert groups** (`--group_experts True`, **off by default**). All experts of a block
+  that play the same role (`experts.*.gate_up_proj`, `experts.*.down_proj`) form one unit:
+  one non-factorized tuning pass, one ADMM pass, one factorized tuning pass for the whole
+  group, instead of one of each per expert. Attention and shared-expert layers are still
+  handled one by one. This changes the algorithm: experts in a group no longer compensate
+  for each other's quantization error one after another.
+* **Batched ADMM** (`--admm_batch_size`, default 32). Within a group, same-shaped matrices
+  are factorized as one stack. The result per matrix is identical to factorizing it alone.
+
+Measured on a tiny random-weight Qwen3-MoE (2 blocks, 16 experts, CPU, 4 seeds): grouping
+made block reconstruction 4.6x faster (4.8 s vs 22.0 s) and raised held-out KL to the
+full-precision model by 22% on average (0.0088 vs 0.0072), worse on all 4 seeds. On a tiny
+Qwen4-MoE (4 blocks, 16 experts) it was 4.1x faster (16.8 s vs 69.3 s) with held-out KL 6%
+higher on average (0.00032 vs 0.00030; worse on 2 seeds, better on 1, equal on 1). That is
+why it is opt-in. It has not been measured on a real model; the trade may look different
+there, and for Qwen4 (512 experts per block) it is probably the only practical setting.
+
 ## Resume (per-block checkpointing)
 
 A long compress now checkpoints after every decoder block, so a reboot / OOM / kill
 does not lose the run. Two sidecar files next to `--qmodel_path`:
 
-* `<out>.partial.pt` — compressed-so-far state dict (written atomically)
+* `<out>.partial/block_NNNN.pt` — the packed state of compressed block N, written once
 * `<out>.resume_meta.pt` — `{next_block, config fingerprint, loop carry tensors}`
 
 Re-running the same command resumes from `next_block` (block-recon) or jumps straight
 to the KD phase if block-recon already finished. The checkpoint is **config-stamped**:
 if you change `bits`/calibration/etc., the stale checkpoint is ignored and the run
-starts fresh. On successful completion both sidecars are deleted.
+starts fresh. On successful completion the resume files are deleted.
 
-**Disk note:** `<out>.partial.pt` currently holds the whole model state each write
-(compressed blocks + the not-yet-compressed fp blocks), so it is ~model-sized (e.g.
-~12 GB for a 7B model) and is rewritten every block. Point `--qmodel_path` at a volume
-with several × the model size free — **not** a small `tmpfs`/`/tmp`. Slimming this to
-compressed-blocks-only is listed under limitations.
+**Disk note:** block files hold only compressed blocks (small); blocks not reached yet
+reload from the base model. The meta file holds the two activation caches
+(`num_calib_samples x seqlen x hidden` each, e.g. ~2 GB each for a 4096-wide model at the
+defaults) and is rewritten every block. Checkpoints written by earlier versions
+(`<out>.partial.pt`) are not picked up.
 
 ## Robustness fixes (apply to dense + MoE)
 
@@ -81,9 +104,9 @@ Most llama-style MoE arches work with no code change: `get_decoder_layers` falls
 to `model.model.layers`, and `get_layers_to_factorize` enumerates block Linears and
 excludes routers. To add an arch whose router isn't caught by the name/shape rule, add
 its router's last-name to `router_names` in `get_layers_to_factorize`
-(`nanoquant/utils/utils.py`). For a hybrid (SSM/linear-attention) arch you additionally
-need: role-based exclusion of SSM internals, and a block-recon loop that threads
-recurrent state — not yet implemented.
+(`nanoquant/utils/utils.py`). For a hybrid (linear-attention) arch, see how Qwen4 is
+handled in `nanoquant/utils/hybrid.py`: role-based exclusion of control paths, wide block
+I/O, and per-sample block kwargs.
 
 ## Known limitations
 
@@ -92,11 +115,7 @@ recurrent state — not yet implemented.
   calibration time; routing-aware calibration is future work.
 * **Fast serving** of a compressed MoE is not wired up: it loads and runs in PyTorch,
   but the custom gemv/gemm kernels + fused expert routing are not integrated.
-* **Hybrid (SSM) arches** are out of scope (see table).
-* **Resume checkpoint size** — the per-block checkpoint rewrites the whole model state
-  (~model-sized) each block. Correct and proven, but disk-hungry; slimming it to the
-  compressed + completed-block fp params (reloading the untouched remainder from the base
-  model) would cut it to a small fraction. Future work; for now use a roomy volume.
+* **Qwen3.5** is not supported; Qwen4 is, with the caveats in QWEN4_SUPPORT.md.
 
 ## Tests
 

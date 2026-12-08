@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Samsung Electronics Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import inspect
 import os
 import time
@@ -13,6 +14,26 @@ from transformers import (AutoConfig, AutoModelForCausalLM, AutoTokenizer, Gener
 
 from ..kernel.utils import binary_unpacker
 from ..utils.utils import cleanup_memory, get_decoder_layers
+from .hybrid import (PER_SAMPLE, PER_SAMPLE_KEYS, causal_lm_class, has_stacked_experts, is_hybrid,
+                     prepare_model)
+
+
+@contextlib.contextmanager
+def _no_weight_init():
+    """Temporarily turn the common nn.init functions into no-ops."""
+    names = ("kaiming_uniform_", "uniform_", "normal_")
+    saved = {n: getattr(nn.init, n) for n in names}
+
+    def skip(*args, **kwargs):
+        pass
+
+    try:
+        for n in names:
+            setattr(nn.init, n, skip)
+        yield
+    finally:
+        for n, fn in saved.items():
+            setattr(nn.init, n, fn)
 
 
 def load_model(model_id, seqlen=2048, device_map="cpu"):
@@ -21,33 +42,41 @@ def load_model(model_id, seqlen=2048, device_map="cpu"):
     
     For large models (>70B), use device_map="auto" with max_memory for GPU+CPU offloading.
     """
-    def skip(*args, **kwargs):
-        pass
-
-    nn.init.kaiming_uniform_ = skip
-    nn.init.uniform_ = skip
-    nn.init.normal_ = skip
-
     # load model from huggingface
     print(f"Loading model '{model_id}'...")
 
     config = None
+    model_cls = AutoModelForCausalLM
     if "mobilellm" in model_id.lower():  # have to adjust config for mobilellm, to enable lm_head
         config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
         config.share_embedding = False
-
-    # load model with device_map
-    if device_map == "cpu":
-        # Default: load to CPU for calibration and training
-        model = AutoModelForCausalLM.from_pretrained(model_id, config=config, torch_dtype=torch.bfloat16,
-                                                     attn_implementation="sdpa", low_cpu_mem_usage=True,
-                                                     trust_remote_code=True, device_map={'': 'cpu'})
     else:
-        # For large models: load with specified device_map (e.g., "auto" for GPU+CPU offloading)
-        model = AutoModelForCausalLM.from_pretrained(model_id, config=config, torch_dtype=torch.bfloat16,
-                                                     attn_implementation="sdpa", low_cpu_mem_usage=True,
-                                                     trust_remote_code=True, device_map=device_map,
-                                                     max_memory={0: '80GiB'})
+        # Qwen4 checkpoints are multimodal; load only the text decoder (see hybrid.causal_lm_class).
+        model_cls = _hybrid_causal_lm_class(model_id) or AutoModelForCausalLM
+
+    # load model with device_map; weight init is skipped only while loading (the weights
+    # are about to be overwritten) and restored afterwards
+    with _no_weight_init():
+        if device_map == "cpu":
+            # Default: load to CPU for calibration and training
+            model = model_cls.from_pretrained(model_id, config=config, dtype=torch.bfloat16,
+                                              attn_implementation="sdpa", low_cpu_mem_usage=True,
+                                              trust_remote_code=True, device_map={'': 'cpu'})
+        else:
+            # For large models: load with specified device_map (e.g., "auto" for GPU+CPU offloading).
+            # NQ_MAX_GPU_MEMORY (e.g. "80GiB") caps GPU 0; unset lets accelerate use what is free.
+            extra = {}
+            if os.environ.get("NQ_MAX_GPU_MEMORY"):
+                extra["max_memory"] = {0: os.environ["NQ_MAX_GPU_MEMORY"]}
+            model = model_cls.from_pretrained(model_id, config=config, dtype=torch.bfloat16,
+                                              attn_implementation="sdpa", low_cpu_mem_usage=True,
+                                              trust_remote_code=True, device_map=device_map, **extra)
+
+    # MoE on transformers 5.x: per-expert Linears. Qwen4: keep the n-gram table off the GPU.
+    if has_stacked_experts(model) and device_map != "cpu":
+        print("Warning: MoE experts are rebuilt as per-expert Linears after loading; "
+              "accelerate offload hooks from device_map are not carried over to them.")
+    model = prepare_model(model)
 
     print(model)
 
@@ -84,7 +113,7 @@ def load_model(model_id, seqlen=2048, device_map="cpu"):
 
         elif model.config.model_type in ["llama", "mistral", "mixtral", "qwen2", "qwen3", "qwen2_moe",
                                           "qwen3_moe", "olmoe", "deepseek_v2", "deepseek_v3"] \
-                or model.config.model_type.startswith("gemma"):
+                or model.config.model_type.startswith("gemma") or is_hybrid(model.config.model_type):
             print(
                 f"Model type is {model.config.model_type} which uses RoPE. `max_position_embeddings` in config updated. No learned embedding resize needed."
             )
@@ -99,6 +128,14 @@ def load_model(model_id, seqlen=2048, device_map="cpu"):
         model.seqlen = seqlen
 
     return model
+
+
+def _hybrid_causal_lm_class(model_id):
+    try:
+        config = AutoConfig.from_pretrained(model_id)
+    except Exception:  # e.g. remote-code configs; those are never Qwen4
+        return None
+    return causal_lm_class(config)
 
 
 def load_tokenizer(model_name):
@@ -140,12 +177,21 @@ def cache_inputs_and_kwargs(model, dataloader, dev):
             self.module = module
 
         def forward(self, inp, **kwargs):
+            if cache['inputs'] is None:
+                # Block input width is hidden_size, or hc_count * hidden_size for Qwen4.
+                cache['inputs'] = torch.zeros((n_samples, model.seqlen, inp.shape[-1]), dtype=dtype)
             cache['inputs'][cache['i']] = inp.cpu()
             cache['i'] += 1
+            # kwargs that differ per sample (Qwen4 PLE token ids) are kept for every sample
+            for k in PER_SAMPLE_KEYS:
+                if isinstance(kwargs.get(k), torch.Tensor):
+                    cache['per_sample'].setdefault(k, []).append(kwargs[k].cpu())
             if cache['kwargs'] is None:
                 # Cache all kwargs, including position embeddings for Gemma3
                 cache['kwargs'] = {}
                 for k, v in kwargs.items():
+                    if k in PER_SAMPLE_KEYS:
+                        continue
                     if isinstance(v, torch.Tensor):
                         cache['kwargs'][k] = v.cpu()
                     else:
@@ -167,11 +213,7 @@ def cache_inputs_and_kwargs(model, dataloader, dev):
         model.model.embed_tokens.to(dev)
     layers[0].to(dev)
 
-    cache = {
-        'inputs': torch.zeros((n_samples, model.seqlen, model.config.hidden_size), dtype=dtype),
-        'kwargs': None,
-        'i': 0
-    }
+    cache = {'inputs': None, 'kwargs': None, 'per_sample': {}, 'i': 0}
     layers[0] = Catcher(layers[0])
 
     print("Capturing inputs...")
@@ -190,6 +232,8 @@ def cache_inputs_and_kwargs(model, dataloader, dev):
 
     cleanup_memory(verbose=False)
     kwargs = {k: v.to(dev) if isinstance(v, torch.Tensor) else v for k, v in cache['kwargs'].items()}
+    if cache['per_sample']:
+        kwargs[PER_SAMPLE] = {k: torch.cat(v, dim=0).to(dev) for k, v in cache['per_sample'].items()}
     print("Initial input caching finished.")
     return cache['inputs'], kwargs
 
@@ -248,7 +292,7 @@ def get_compressed_state_dict(model: nn.Module):
     return final_state_dict
 
 
-def _load_and_process_state_dict(checkpoint_path: str, dtype: torch.dtype) -> Dict[str, Any]:
+def _load_and_process_state_dict(checkpoint_path: str, dtype: torch.dtype, verbose: bool = True) -> Dict[str, Any]:
     t0 = time.time()
     if not os.path.exists(checkpoint_path):
         raise FileNotFoundError(f"Could not find model weights at {checkpoint_path}")
@@ -263,21 +307,25 @@ def _load_and_process_state_dict(checkpoint_path: str, dtype: torch.dtype) -> Di
 
     try:
         sd = torch.load(checkpoint_path, **kwargs)
-    except Exception:
-        if kwargs.get("weights_only", False):
-            kwargs["weights_only"] = False  # ONLY if you trust the checkpoint
+    except Exception as e:
+        # Full pickle can execute code from the file, so it is opt-in.
+        if kwargs.get("weights_only", False) and os.environ.get("NQ_ALLOW_PICKLE") == "1":
+            kwargs["weights_only"] = False
             sd = torch.load(checkpoint_path, **kwargs)
         else:
-            raise
+            raise RuntimeError(f"Could not load {checkpoint_path} with the safe (weights-only) loader: {e}. "
+                               "If you trust this file, set NQ_ALLOW_PICKLE=1 to load it with full pickle.") from e
 
     if not isinstance(sd, dict):
         raise TypeError(f"Expected a state_dict dict from {checkpoint_path}, got {type(sd)}")
 
     if not any(k.endswith("_packed") for k in sd):
-        print("INFO: No packed weights found. Loading weights as is.")
+        if verbose:
+            print("INFO: No packed weights found. Loading weights as is.")
         return sd
 
-    print("INFO: Packed format detected. Unpacking weights...")
+    if verbose:
+        print("INFO: Packed format detected. Unpacking weights...")
 
     packed = {k: v for k, v in sd.items() if k.endswith("_packed")}
     shapes = {k: v for k, v in sd.items() if k.endswith("_shape")}
@@ -296,7 +344,8 @@ def _load_and_process_state_dict(checkpoint_path: str, dtype: torch.dtype) -> Di
     del packed, shapes
     cleanup_memory()
 
-    print(f"INFO: Unpacking took {time.time() - t0:.2f}s.")
+    if verbose:
+        print(f"INFO: Unpacking took {time.time() - t0:.2f}s.")
     return out
 
 
@@ -306,20 +355,27 @@ def load_compressed_model(model_name_or_path: str, checkpoint_path: str, seqlen:
     print(f"INFO: Loading model config from '{model_name_or_path}' and weights from '{checkpoint_path}'.")
     config = AutoConfig.from_pretrained(model_name_or_path)
 
+    def build_model():
+        # Same structure as what was compressed: per-expert Linears, and for Qwen4 the text-only decoder.
+        model_cls = causal_lm_class(config)
+        if model_cls is not None:
+            return prepare_model(model_cls(config.text_config))
+        return prepare_model(AutoModelForCausalLM.from_config(config))
+
     # Build model with empty/meta init if possible (saves time/RAM)
     meta_init = False
     try:
         from accelerate import init_empty_weights  # type: ignore
         with init_empty_weights():
-            model = AutoModelForCausalLM.from_config(config)
+            model = build_model()
         meta_init = True
     except Exception:
         try:
             with torch.device("meta"):
-                model = AutoModelForCausalLM.from_config(config)
+                model = build_model()
             meta_init = True
         except Exception:
-            model = AutoModelForCausalLM.from_config(config)
+            model = build_model()
 
     sd = _load_and_process_state_dict(checkpoint_path, dtype)
 
@@ -342,7 +398,7 @@ def load_compressed_model(model_name_or_path: str, checkpoint_path: str, seqlen:
             model.load_state_dict(sd, strict=False, assign=True)
         except TypeError:
             # assign=True unsupported -> guaranteed fallback path
-            model = AutoModelForCausalLM.from_config(config)
+            model = build_model()
             convert_layers(model)
             model.load_state_dict(sd, strict=False)
             meta_init = False
@@ -393,6 +449,7 @@ def load_compressed_model(model_name_or_path: str, checkpoint_path: str, seqlen:
         total_gb += param.nelement() * param.element_size() / (1024**3)
     print(f"Loaded compressed model size: {total_gb:.2f} GB")
 
+    config = model.config
     model.seqlen = seqlen if seqlen != -1 else config.max_position_embeddings
     model.config._attn_implementation = "sdpa"
     model.eval()

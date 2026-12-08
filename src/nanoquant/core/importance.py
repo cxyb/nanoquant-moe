@@ -297,8 +297,7 @@ def collect_stats(model, dataloader, dev, use_truefisher=False, model_offload=Fa
         model.enable_input_require_grads()
     if hasattr(model.config, "use_cache"):
         model.config.use_cache = False
-    if hasattr(model, "gradient_checkpointing_enable"):
-        model.gradient_checkpointing_enable()
+    model.activation_checkpointing_enable()
 
     stats = {
         'i_norm': defaultdict(lambda: torch.zeros(0, dtype=torch.float32, device=stats_device)),

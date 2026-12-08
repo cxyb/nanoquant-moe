@@ -11,6 +11,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from .hybrid import KEEP_FP_NAMES, has_stacked_experts, is_hybrid
+
 
 def set_seed(seed, use_deterministic=False):
     random.seed(seed)
@@ -32,10 +34,11 @@ def set_seed(seed, use_deterministic=False):
 
 def cleanup_memory(verbose=False) -> None:
     caller_name = ""
-    try:
-        caller_name = f" (from {inspect.stack()[1].function})"
-    except (ValueError, KeyError):
-        pass
+    if verbose:
+        try:
+            caller_name = f" (from {inspect.stack()[1].function})"
+        except (ValueError, KeyError):
+            pass
 
     def total_reserved_mem() -> int:
         return sum(torch.cuda.memory_reserved(device=i) for i in range(torch.cuda.device_count()))
@@ -74,6 +77,11 @@ def find_layers(module, layers=None, name=''):
     return res
 
 
+def default_device() -> str:
+    """Device the compression pipeline runs on: env `NQ_DEVICE`, else cuda when available, else cpu."""
+    return os.environ.get("NQ_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
+
+
 def num_experts_of(config):
     """Expert count across MoE naming conventions, or None for dense models.
     Mixtral: num_local_experts; Qwen/OLMoE: num_experts; DeepSeek: n_routed_experts."""
@@ -93,6 +101,28 @@ def get_layers_to_factorize(model_type: str, model=None) -> list[str]:
       * scalar gates     (``out_features == 1``, e.g. shared_expert_gate).
     This covers attention projections + every expert (routed and shared) FFN matrix.
     """
+    if model is not None and has_stacked_experts(model):
+        # transformers 5.x stores experts as 3-D tensors, which the Linear-based pipeline cannot
+        # see. Refuse rather than silently leave ~all of a MoE model uncompressed.
+        raise RuntimeError("MoE experts are still stacked tensors; load the model with "
+                           "nanoquant.utils.load_utils.load_model (or call hybrid.prepare_model) first.")
+
+    if model is not None and is_hybrid(model_type):
+        # Qwen4 family: role-based selection. Everything in a block is factorized except the
+        # control paths in KEEP_FP_NAMES and scalar gates. The MoE router is a bare Parameter
+        # (never a Linear), and the routed experts are Linears once `unstack_experts` has run.
+        seen, ret = set(), []
+        for block in get_decoder_layers(model):
+            for name, lin in find_layers(block).items():
+                if name.rsplit(".", 1)[-1] in KEEP_FP_NAMES or lin.out_features == 1:
+                    continue
+                if name not in seen:
+                    seen.add(name)
+                    ret.append(name)
+        # token mixers first, then the feed-forward path (stable within each group)
+        ret.sort(key=lambda n: 0 if n.startswith(("linear_attn.", "self_attn.")) else 1)
+        return ret
+
     if model is not None:
         n_exp = num_experts_of(model.config)
         if n_exp:
@@ -222,3 +252,43 @@ def calculate_ranks(model, layers_to_analyze, quant_config):
                 final_rank = _validate_rank(final_rank, lx.in_features, lx.out_features)
                 ranks[f"{i}.{name}"] = final_rank
     return ranks
+
+
+def compression_report(model) -> str:
+    """Achieved storage cost of a (partly) compressed model, in bits per original weight.
+
+    Counts what the checkpoint stores: 1 bit per binary factor entry, 16 bits for every other
+    value (scales, biases, full-precision layers, embeddings). "Original weight" is the
+    weight count of the uncompressed model, so the figures are comparable with `--bits`.
+    """
+    from ..modules.linear import NanoQuantLinear
+
+    def tally(root):
+        q_bits = q_orig = fp = 0
+        seen = set()
+        for mod in root.modules():
+            if isinstance(mod, NanoQuantLinear):
+                q_orig += mod.in_features * mod.out_features
+                for name, p in mod.named_parameters(recurse=False):
+                    seen.add(id(p))
+                    binary = name in ("U", "V", "U_latent", "V_latent")
+                    q_bits += p.numel() * (1 if binary else 16)
+        for p in root.parameters():
+            if id(p) not in seen:
+                seen.add(id(p))
+                fp += p.numel()
+        return q_bits, q_orig, fp
+
+    lines = ["[NanoQuant] achieved size (bits per original weight):"]
+    blocks = get_decoder_layers(model)
+    for label, parts in (("decoder blocks", list(blocks)), ("whole model", [model])):
+        q_bits = q_orig = fp = 0
+        for part in parts:
+            b, o, f = tally(part)
+            q_bits, q_orig, fp = q_bits + b, q_orig + o, fp + f
+        if label == "decoder blocks":
+            lines.append(f"    factorized layers : {q_bits / max(q_orig, 1):.3f} bpw over {q_orig / 1e6:.2f}M weights")
+        total_bits, total_orig = q_bits + 16 * fp, q_orig + fp
+        lines.append(f"    {label:<18}: {total_bits / max(total_orig, 1):.3f} bpw  "
+                     f"({fp / 1e6:.2f}M weights kept at 16 bit, {total_bits / 8 / 1024**3:.3f} GiB)")
+    return "\n".join(lines)

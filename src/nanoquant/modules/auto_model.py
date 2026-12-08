@@ -6,10 +6,11 @@ from pathlib import Path
 
 import torch
 
-from ..core.compress_model import compress_block_recon, compress_model_recon
+from ..core.compress_model import cache_teacher, compress_block_recon, compress_model_recon
 from ..core.importance import collect_stats, get_shrunk_stats, register_stats
 from ..utils.data_utils import get_calib_loader, prepare_dataset
 from ..utils.load_utils import (get_compressed_state_dict, load_compressed_model, load_model, load_tokenizer)
+from ..utils.utils import default_device
 
 
 class AutoNQModel():
@@ -47,7 +48,6 @@ class AutoNQModel():
         # load model and fp_model
         device_map = quant_config.get('device_map', 'cpu')
         model = load_model(model_id, quant_config['seqlen'], device_map=device_map)
-        fp_model = load_model(model_id, quant_config['seqlen'], device_map=device_map)
 
         # load dataloader
         data = prepare_dataset(model_id, quant_config)
@@ -56,12 +56,13 @@ class AutoNQModel():
                                       quant_config['seqlen'])
 
         # get importance via calibration
-        raw_stats = collect_stats(model, dataloader, "cuda", strategy=quant_config['calib_strategy'])
+        teacher = cache_teacher(model, dataloader)
+        raw_stats = collect_stats(model, dataloader, default_device(), strategy=quant_config['calib_strategy'])
         shrunk_stats = get_shrunk_stats(raw_stats, shrinkage=quant_config['calib_shrinkage'])
         model = register_stats(model, shrunk_stats)
 
-        model = compress_block_recon(model, fp_model, dataloader, quant_config)
-        model = compress_model_recon(model, fp_model, dataloader, quant_config)
+        model = compress_block_recon(model, None, dataloader, quant_config)
+        model = compress_model_recon(model, teacher, dataloader, quant_config)
 
         return model
 
